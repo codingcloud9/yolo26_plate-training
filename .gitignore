@@ -1,0 +1,30 @@
+# 데이터
+data/raw/
+data/ocr/
+
+# 학습 산출물
+runs/
+weights/
+*.pt
+*.pth
+*.bin
+*.safetensors
+*.onnx
+
+# Python
+__pycache__/
+*.pyc
+venv/
+.venv/
+
+# IDE
+.vscode/
+.idea/
+
+# OS
+.DS_Store
+Thumbs.db
+
+.omx
+.omc
+.claude

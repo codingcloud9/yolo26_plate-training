@@ -1,0 +1,8 @@
+numpy
+pillow
+# Install torch separately for your CPU/CUDA environment.
+torch
+# TrOCR fine-tuning
+transformers>=4.35.0
+sentencepiece
+accelerate
