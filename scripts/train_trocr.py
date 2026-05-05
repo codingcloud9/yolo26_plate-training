@@ -117,19 +117,15 @@ def main() -> None:
     _fix_sinusoidal_embeddings(model, device)
     model = model.to(device)
 
-    # TrOCR fine-tuning convention (Microsoft/HuggingFace tutorial):
-    # decoder starts with <s> (cls=0), not </s> (eos=2).
-    model.config.decoder_start_token_id = processor.tokenizer.cls_token_id
-    model.config.pad_token_id = processor.tokenizer.pad_token_id
-    model.config.eos_token_id = processor.tokenizer.eos_token_id
+    # microsoft/trocr-large-printed defaults: decoder_start = </s> = 2 (BART convention).
+    # Verified empirically: base model uses 2 and produces sensible output.
+    # Mirror the parent config from the decoder sub-config (it already has the right values).
+    model.config.decoder_start_token_id = model.config.decoder.eos_token_id
+    model.config.pad_token_id = model.config.decoder.pad_token_id
+    model.config.eos_token_id = model.config.decoder.eos_token_id
     model.config.vocab_size = model.config.decoder.vocab_size
-    model.generation_config.decoder_start_token_id = processor.tokenizer.cls_token_id
-    model.generation_config.pad_token_id = processor.tokenizer.pad_token_id
-    model.generation_config.eos_token_id = processor.tokenizer.eos_token_id
-    model.generation_config.bos_token_id = processor.tokenizer.bos_token_id
-    model.generation_config.max_length = MAX_LABEL_LENGTH
-    model.generation_config.early_stopping = True
     model.generation_config.num_beams = 4
+    model.generation_config.early_stopping = True
 
     train_loader = DataLoader(
         PlateDataset(args.train_manifest.resolve(), processor),
