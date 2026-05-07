@@ -15,7 +15,6 @@ from transformers import TrOCRProcessor, VisionEncoderDecoderModel
 from ocr_common import (
     DEFAULT_TRAIN_CSV,
     DEFAULT_VAL_CSV,
-    OcrSample,
     cer,
     edit_distance,
     normalize_text,
@@ -85,10 +84,35 @@ def fix_sinusoidal_embeddings(model: VisionEncoderDecoderModel, device: torch.de
 
 def configure_model(model: VisionEncoderDecoderModel, processor: TrOCRProcessor) -> None:
     tokenizer = processor.tokenizer
-    model.config.decoder_start_token_id = model.config.decoder_start_token_id or tokenizer.cls_token_id or tokenizer.bos_token_id or tokenizer.eos_token_id
-    model.config.pad_token_id = model.config.pad_token_id or tokenizer.pad_token_id
-    model.config.eos_token_id = model.config.eos_token_id or tokenizer.eos_token_id
-    model.config.vocab_size = model.config.decoder.vocab_size
+
+    decoder_start_token_id = (
+        getattr(model.config, "decoder_start_token_id", None)
+        or getattr(model.generation_config, "decoder_start_token_id", None)
+        or getattr(model.config.decoder, "decoder_start_token_id", None)
+        or tokenizer.cls_token_id
+        or tokenizer.bos_token_id
+        or tokenizer.eos_token_id
+    )
+    pad_token_id = (
+        getattr(model.config, "pad_token_id", None)
+        or getattr(model.generation_config, "pad_token_id", None)
+        or getattr(model.config.decoder, "pad_token_id", None)
+        or tokenizer.pad_token_id
+    )
+    eos_token_id = (
+        getattr(model.config, "eos_token_id", None)
+        or getattr(model.generation_config, "eos_token_id", None)
+        or getattr(model.config.decoder, "eos_token_id", None)
+        or tokenizer.eos_token_id
+    )
+
+    model.config.decoder_start_token_id = decoder_start_token_id
+    model.config.pad_token_id = pad_token_id
+    model.config.eos_token_id = eos_token_id
+    model.generation_config.decoder_start_token_id = decoder_start_token_id
+    model.generation_config.pad_token_id = pad_token_id
+    model.generation_config.eos_token_id = eos_token_id
+    model.config.vocab_size = getattr(model.config.decoder, "vocab_size", len(tokenizer))
     model.generation_config.max_new_tokens = MAX_LABEL_LENGTH
     model.generation_config.num_beams = 1
     model.generation_config.early_stopping = False
