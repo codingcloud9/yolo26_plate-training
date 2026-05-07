@@ -1,7 +1,9 @@
-#!/usr/bin/env python3
 from __future__ import annotations
 
 import argparse
+import csv
+import json
+from collections import defaultdict
 from pathlib import Path
 
 import torch
@@ -9,17 +11,15 @@ from PIL import Image
 from torch.utils.data import DataLoader, Dataset
 from transformers import TrOCRProcessor, VisionEncoderDecoderModel
 
-from ocr_common import DEFAULT_OCR_DIR, load_samples, cer, normalize_text
+from ocr_common import DEFAULT_TEST_CSV, cer, edit_distance, normalize_text, read_csv_samples
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_WEIGHTS = REPO_ROOT / "runs" / "ocr" / "trocr" / "best"
-DEFAULT_MANIFEST = DEFAULT_OCR_DIR / "test.jsonl"
+
 MAX_LABEL_LENGTH = 32
 
 
 class EvalDataset(Dataset):
-    def __init__(self, manifest_path: Path, processor: TrOCRProcessor) -> None:
-        self.samples = load_samples(manifest_path)
+    def __init__(self, csv_path: Path, processor: TrOCRProcessor) -> None:
+        self.samples = read_csv_samples(csv_path)
         self.processor = processor
 
     def __len__(self) -> int:
@@ -27,111 +27,105 @@ class EvalDataset(Dataset):
 
     def __getitem__(self, index: int) -> dict:
         sample = self.samples[index]
-        image = Image.open(sample["image_path"]).convert("RGB")
+        image = Image.open(sample.image_path).convert("RGB")
         pixel_values = self.processor(images=image, return_tensors="pt").pixel_values.squeeze(0)
         return {
             "pixel_values": pixel_values,
-            "text": sample["text"],
-            "normalized_text": sample["normalized_text"],
+            "image_path": str(sample.image_path),
+            "text": normalize_text(sample.text),
         }
 
 
 def collate_batch(batch: list[dict]) -> dict:
     return {
         "pixel_values": torch.stack([item["pixel_values"] for item in batch]),
+        "image_paths": [item["image_path"] for item in batch],
         "texts": [item["text"] for item in batch],
-        "normalized_texts": [item["normalized_text"] for item in batch],
     }
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Evaluate TrOCR checkpoint or run single-image inference.")
-    parser.add_argument("--weights", type=Path, default=DEFAULT_WEIGHTS, help="HuggingFace model directory")
-    parser.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST)
-    parser.add_argument("--image", type=Path)
-    parser.add_argument("--batch", type=int, default=8)
-    parser.add_argument("--device", default="cpu")
+    parser = argparse.ArgumentParser(description="Evaluate exported TrOCR OCR model.")
+    parser.add_argument("--model", type=Path, default=Path("artifacts/license_plate_trocr"))
+    parser.add_argument("--csv", type=Path, default=DEFAULT_TEST_CSV)
+    parser.add_argument("--batch-size", type=int, default=4)
+    parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    parser.add_argument("--output", type=Path, default=Path("artifacts/evaluation_predictions.csv"))
     return parser.parse_args()
 
 
-def _fix_sinusoidal_embeddings(model: VisionEncoderDecoderModel, device: torch.device) -> None:
-    """TrOCRSinusoidalPositionalEmbedding.weights는 일반 텐서라 .to()로 이동 안 됨."""
-    for module in model.modules():
-        if hasattr(module, "weights") and hasattr(module, "get_embedding"):
-            module.weights = module.get_embedding(
-                module.weights.size(0), module.embedding_dim, module.padding_idx
-            ).to(device)
-
-
-def load_model(weights_path: Path, device: torch.device) -> tuple[VisionEncoderDecoderModel, TrOCRProcessor]:
-    processor = TrOCRProcessor.from_pretrained(str(weights_path))
-    model = VisionEncoderDecoderModel.from_pretrained(str(weights_path), low_cpu_mem_usage=False)
-    _fix_sinusoidal_embeddings(model, device)
-    model = model.to(device)
+def load_model(model_dir: Path, device: torch.device) -> tuple[TrOCRProcessor, VisionEncoderDecoderModel]:
+    processor = TrOCRProcessor.from_pretrained(model_dir, local_files_only=True)
+    model = VisionEncoderDecoderModel.from_pretrained(model_dir, local_files_only=True, low_cpu_mem_usage=False)
+    model.to(device)
     model.eval()
-    return model, processor
-
-
-def generate_predictions(model: VisionEncoderDecoderModel, processor: TrOCRProcessor, pixel_values: torch.Tensor) -> list[str]:
-    with torch.no_grad():
-        generated_ids = model.generate(pixel_values, max_new_tokens=MAX_LABEL_LENGTH)
-    return [p.strip() for p in processor.batch_decode(generated_ids, skip_special_tokens=True)]
-
-
-def evaluate_manifest(
-    model: VisionEncoderDecoderModel,
-    processor: TrOCRProcessor,
-    manifest_path: Path,
-    batch_size: int,
-    device: torch.device,
-) -> None:
-    dataset = EvalDataset(manifest_path, processor)
-    if len(dataset) == 0:
-        print(f"Manifest is empty: {manifest_path}")
-        return
-
-    loader = DataLoader(dataset, batch_size=batch_size, shuffle=False, collate_fn=collate_batch)
-    raw_exact = 0
-    normalized_exact = 0
-    cer_total = 0.0
-    total = 0
-
-    for batch in loader:
-        preds = generate_predictions(model, processor, batch["pixel_values"].to(device))
-        for pred, raw_text, norm_text in zip(preds, batch["texts"], batch["normalized_texts"]):
-            raw_exact += int(pred == raw_text)
-            normalized_exact += int(normalize_text(pred) == norm_text)
-            cer_total += cer(norm_text, normalize_text(pred))
-            total += 1
-
-    print(f"Evaluated {total} samples from {manifest_path}")
-    print(f"raw_exact_match: {raw_exact / total:.4f}")
-    print(f"normalized_exact_match: {normalized_exact / total:.4f}")
-    print(f"cer: {cer_total / total:.4f}")
-
-
-def infer_single_image(
-    model: VisionEncoderDecoderModel,
-    processor: TrOCRProcessor,
-    image_path: Path,
-    device: torch.device,
-) -> None:
-    image = Image.open(image_path).convert("RGB")
-    pixel_values = processor(images=image, return_tensors="pt").pixel_values.to(device)
-    pred = generate_predictions(model, processor, pixel_values)[0]
-    print(f"image: {image_path.resolve()}")
-    print(f"text: {pred}")
-    print(f"normalized_text: {normalize_text(pred)}")
+    return processor, model
 
 
 def main() -> None:
     args = parse_args()
     device = torch.device(args.device)
-    model, processor = load_model(args.weights.resolve(), device)
-    if args.image:
-        infer_single_image(model, processor, args.image.resolve(), device)
-        return
-    evaluate_manifest(model, processor, args.manifest.resolve(), args.batch, device)
+    processor, model = load_model(args.model, device)
+    dataset = EvalDataset(args.csv, processor)
+    loader = DataLoader(dataset, batch_size=args.batch_size, shuffle=False, collate_fn=collate_batch)
+
+    rows: list[dict[str, str | bool | float]] = []
+    exact = 0
+    distance_total = 0
+    cer_total = 0.0
+    per_length: defaultdict[int, list[int]] = defaultdict(list)
+
+    with torch.no_grad():
+        for batch in loader:
+            generated_ids = model.generate(
+                batch["pixel_values"].to(device),
+                max_new_tokens=MAX_LABEL_LENGTH,
+                num_beams=1,
+            )
+            preds = [
+                normalize_text(text)
+                for text in processor.batch_decode(generated_ids, skip_special_tokens=True)
+            ]
+            for image_path, truth, pred in zip(batch["image_paths"], batch["texts"], preds):
+                correct = truth == pred
+                exact += int(correct)
+                distance = edit_distance(truth, pred)
+                distance_total += distance
+                cer_total += cer(truth, pred)
+                per_length[len(truth)].append(int(correct))
+                rows.append(
+                    {
+                        "image_path": image_path,
+                        "ground_truth": truth,
+                        "prediction": pred,
+                        "correct": correct,
+                        "edit_distance": distance,
+                    }
+                )
+
+    total = max(1, len(rows))
+    metrics = {
+        "samples": len(rows),
+        "normalized_exact_match": exact / total,
+        "cer": cer_total / total,
+        "average_edit_distance": distance_total / total,
+        "per_length_accuracy": {
+            str(length): sum(values) / max(1, len(values)) for length, values in sorted(per_length.items())
+        },
+        "failure_samples": [row for row in rows if not row["correct"]][:25],
+    }
+
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    with args.output.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(
+            handle,
+            fieldnames=["image_path", "ground_truth", "prediction", "correct", "edit_distance"],
+        )
+        writer.writeheader()
+        writer.writerows(rows)
+
+    print(json.dumps(metrics, ensure_ascii=False, indent=2))
+    print(f"predictions: {args.output}")
 
 
 if __name__ == "__main__":

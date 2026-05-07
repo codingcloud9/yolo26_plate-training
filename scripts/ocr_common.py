@@ -1,148 +1,142 @@
-#!/usr/bin/env python3
 from __future__ import annotations
 
+import csv
 import json
-import math
+import re
 import unicodedata
-from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
 
 from PIL import Image
 
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_RAW_IMAGE_DIR = REPO_ROOT / "data" / "raw" / "images"
-DEFAULT_RAW_LABEL_DIR = REPO_ROOT / "data" / "raw" / "labels"
-DEFAULT_OCR_DIR = REPO_ROOT / "data" / "ocr"
-DEFAULT_SAMPLES_PATH = DEFAULT_OCR_DIR / "samples.jsonl"
-DEFAULT_CHARSET_PATH = DEFAULT_OCR_DIR / "charset.txt"
-IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
-BLANK_INDEX = 0
+RAW_IMAGE_DIR = REPO_ROOT / "data" / "raw" / "images"
+RAW_LABEL_DIR = REPO_ROOT / "data" / "raw" / "labels"
+DATA_DIR = REPO_ROOT / "data"
+DEFAULT_TRAIN_CSV = DATA_DIR / "train.csv"
+DEFAULT_VAL_CSV = DATA_DIR / "val.csv"
+DEFAULT_TEST_CSV = DATA_DIR / "test.csv"
+IMAGE_EXTENSIONS = {".bmp", ".jpeg", ".jpg", ".png", ".tif", ".tiff", ".webp"}
+ALLOWED_TEXT_RE = re.compile(r"^[0-9A-Z가-힣ㄱ-ㅎㅏ-ㅣ]+$")
 
 
-@dataclass(slots=True)
-class SampleEntry:
-    image_path: str
+@dataclass(frozen=True)
+class OcrSample:
+    image_path: Path
     text: str
-    normalized_text: str
-    id: str
-
-    def to_dict(self) -> dict[str, str]:
-        return {
-            "image_path": self.image_path,
-            "text": self.text,
-            "normalized_text": self.normalized_text,
-            "id": self.id,
-        }
+    sample_id: str = ""
 
 
 def normalize_text(text: str) -> str:
-    normalized = unicodedata.normalize("NFC", text).strip()
-    normalized = normalized.replace(" ", "").replace("-", "")
+    normalized = unicodedata.normalize("NFC", str(text)).strip()
+    for token in (" ", "-", "."):
+        normalized = normalized.replace(token, "")
     return "".join(char.upper() if char.isascii() and char.isalpha() else char for char in normalized)
 
 
-def load_json(path: Path) -> dict:
-    with path.open("r", encoding="utf-8") as handle:
-        return json.load(handle)
+def resolve_project_path(path: str | Path) -> Path:
+    candidate = Path(path)
+    if candidate.is_absolute():
+        return candidate
+    return (REPO_ROOT / candidate).resolve()
 
 
-def build_image_index(image_dir: Path) -> dict[str, Path]:
-    return {
-        path.name: path
-        for path in sorted(image_dir.rglob("*"))
+def project_relative(path: Path) -> str:
+    try:
+        return path.resolve().relative_to(REPO_ROOT).as_posix()
+    except ValueError:
+        return path.resolve().as_posix()
+
+
+def image_files(root: Path) -> list[Path]:
+    if not root.exists():
+        return []
+    return sorted(
+        path
+        for path in root.rglob("*")
         if path.is_file() and path.suffix.lower() in IMAGE_EXTENSIONS
-    }
+    )
 
 
-def ensure_parent(path: Path) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-
-
-def write_jsonl(path: Path, rows: Iterable[dict]) -> None:
-    ensure_parent(path)
-    with path.open("w", encoding="utf-8") as handle:
-        for row in rows:
-            handle.write(json.dumps(row, ensure_ascii=False) + "\n")
-
-
-def load_samples(path: Path) -> list[dict]:
-    samples: list[dict] = []
-    with path.open("r", encoding="utf-8") as handle:
-        for line_number, raw_line in enumerate(handle, start=1):
-            line = raw_line.strip()
-            if not line:
+def read_csv_samples(path: Path) -> list[OcrSample]:
+    samples: list[OcrSample] = []
+    if not path.exists():
+        return samples
+    with path.open("r", encoding="utf-8-sig", newline="") as handle:
+        reader = csv.DictReader(handle)
+        if reader.fieldnames is None or "image_path" not in reader.fieldnames or "text" not in reader.fieldnames:
+            raise ValueError(f"{path} must contain image_path,text columns")
+        for row_number, row in enumerate(reader, start=2):
+            image_path = str(row.get("image_path", "")).strip()
+            text = normalize_text(str(row.get("text", "")))
+            if not image_path and not text:
                 continue
-            try:
-                row = json.loads(line)
-            except json.JSONDecodeError as exc:
-                raise ValueError(f"Invalid JSONL at {path}:{line_number}: {exc}") from exc
-            if not isinstance(row, dict):
-                raise ValueError(f"Expected object at {path}:{line_number}")
-            samples.append(row)
+            samples.append(OcrSample(resolve_project_path(image_path), text, str(row_number)))
     return samples
 
 
-def write_charset(path: Path, texts: Iterable[str]) -> list[str]:
-    charset = sorted({char for text in texts for char in text})
-    ensure_parent(path)
-    with path.open("w", encoding="utf-8") as handle:
-        handle.write("\n".join(charset))
-        if charset:
-            handle.write("\n")
-    return charset
+def write_csv_samples(path: Path, samples: Iterable[OcrSample]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=["image_path", "text"])
+        writer.writeheader()
+        for sample in samples:
+            writer.writerow(
+                {
+                    "image_path": project_relative(sample.image_path),
+                    "text": normalize_text(sample.text),
+                }
+            )
 
 
-def read_charset(path: Path) -> list[str]:
-    with path.open("r", encoding="utf-8") as handle:
-        return [line.rstrip("\n") for line in handle if line.rstrip("\n")]
+def load_raw_samples(image_dir: Path = RAW_IMAGE_DIR, label_dir: Path = RAW_LABEL_DIR) -> tuple[list[OcrSample], dict[str, int]]:
+    images = {path.name: path for path in image_files(image_dir)}
+    samples: list[OcrSample] = []
+    stats = {
+        "labels": 0,
+        "images": len(images),
+        "missing_image": 0,
+        "empty_text": 0,
+        "invalid_json": 0,
+    }
+
+    for label_path in sorted(label_dir.glob("*.json")):
+        stats["labels"] += 1
+        try:
+            data = json.loads(label_path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            stats["invalid_json"] += 1
+            continue
+
+        image_name = Path(str(data.get("imagePath", "")).strip()).name
+        image_path = images.get(image_name)
+        if image_path is None:
+            stats["missing_image"] += 1
+            continue
+
+        text = normalize_text(str(data.get("value", "")))
+        if not text:
+            stats["empty_text"] += 1
+            continue
+
+        samples.append(OcrSample(image_path.resolve(), text, str(data.get("id", label_path.stem))))
+
+    return samples, stats
 
 
-def image_size(path: Path) -> tuple[int, int]:
-    with Image.open(path) as image:
-        return image.size
+def can_open_image(path: Path) -> tuple[bool, tuple[int, int] | None, str | None]:
+    try:
+        with Image.open(path) as image:
+            image.verify()
+        with Image.open(path) as image:
+            return True, image.size, None
+    except Exception as exc:  # external data audit should report and continue
+        return False, None, str(exc)
 
 
-def charset_counter(samples: Iterable[dict], field: str = "text") -> Counter[str]:
-    counter: Counter[str] = Counter()
-    for sample in samples:
-        counter.update(str(sample.get(field, "")))
-    return counter
-
-
-class CTCCodec:
-    def __init__(self, charset: Iterable[str]) -> None:
-        unique_charset = list(dict.fromkeys(charset))
-        self.charset = unique_charset
-        self.char_to_index = {char: index + 1 for index, char in enumerate(unique_charset)}
-        self.index_to_char = {index + 1: char for index, char in enumerate(unique_charset)}
-
-    @property
-    def vocab_size(self) -> int:
-        return len(self.charset) + 1
-
-    def encode(self, text: str) -> list[int]:
-        missing = [char for char in text if char not in self.char_to_index]
-        if missing:
-            missing_display = "".join(dict.fromkeys(missing))
-            raise ValueError(f"Text contains chars outside charset: {missing_display}")
-        return [self.char_to_index[char] for char in text]
-
-    def decode(self, indices: Iterable[int]) -> str:
-        decoded: list[str] = []
-        previous = None
-        for index in indices:
-            index = int(index)
-            if index != BLANK_INDEX and index != previous:
-                decoded.append(self.index_to_char.get(index, ""))
-            previous = index
-        return "".join(decoded)
-
-
-def cer(reference: str, hypothesis: str) -> float:
-    if not reference:
-        return 0.0 if not hypothesis else 1.0
+def edit_distance(reference: str, hypothesis: str) -> int:
     previous = list(range(len(hypothesis) + 1))
     for i, ref_char in enumerate(reference, start=1):
         current = [i]
@@ -156,8 +150,10 @@ def cer(reference: str, hypothesis: str) -> float:
                 )
             )
         previous = current
-    return previous[-1] / max(1, len(reference))
+    return previous[-1]
 
 
-def ceil_div(value: int, divisor: int) -> int:
-    return int(math.ceil(value / divisor))
+def cer(reference: str, hypothesis: str) -> float:
+    if not reference:
+        return 0.0 if not hypothesis else 1.0
+    return edit_distance(reference, hypothesis) / max(1, len(reference))
